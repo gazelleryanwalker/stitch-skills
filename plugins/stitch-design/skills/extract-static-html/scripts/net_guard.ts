@@ -24,9 +24,17 @@ for (const [prefix, bits] of [
   ['240.0.0.0', 4],      // reserved, broadcast
 ] as const) blocked.addSubnet(prefix, bits, 'ipv4');
 for (const [prefix, bits] of [
-  ['::', 128],           // unspecified
-  ['::1', 128],          // loopback
-  ['64:ff9b::', 96],     // NAT64, can map to a private IPv4 address
+  // Ranges that carry an IPv4 address inside an IPv6 one. A gateway or the
+  // host's own stack can turn these into a connection to a private IPv4
+  // address, and none of them is needed to fetch a public image, so the
+  // whole range is refused instead of decoding the embedded address.
+  ['::', 96],            // IPv4-compatible (deprecated), e.g. ::127.0.0.1
+  ['64:ff9b::', 96],     // NAT64 well-known prefix
+  ['64:ff9b:1::', 48],   // NAT64 local-use prefix
+  ['2001::', 32],        // Teredo
+  ['2002::', 16],        // 6to4
+  ['2001:db8::', 32],    // documentation
+  ['fec0::', 10],        // site-local (deprecated)
   ['fc00::', 7],         // unique local
   ['fe80::', 10],        // link-local
   ['ff00::', 8],         // multicast
