@@ -42,6 +42,7 @@ import {
   escapeRawText,
   formatStyleValue,
 } from './html_serialize.ts';
+import { pinnedLookup, resolvePublicAddress, safeImageMime } from './net_guard.ts';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -249,48 +250,11 @@ function isImageUrl(url: string): boolean {
 
 
 
-/**
- * Validate that a URL is safe for outbound requests (SSRF protection).
- * Blocks private/internal network addresses and non-HTTP protocols.
- * URLs parsed from HTML files could be attacker-controlled, so we must
- * ensure they only target public internet hosts.
- */
-function isSafeUrl(parsed: URL): boolean {
-  // Only allow http and https protocols
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return false;
-  }
-
-  const hostname = parsed.hostname.toLowerCase();
-
-  // Block localhost variants
-  if (hostname === 'localhost' || hostname === '[::1]') {
-    return false;
-  }
-
-  // Block private/reserved IPv4 ranges
-  const ipv4Match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (
-      a === 127 ||          // 127.0.0.0/8  (loopback)
-      a === 10 ||           // 10.0.0.0/8   (private)
-      a === 0 ||            // 0.0.0.0/8    (unspecified)
-      (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 (private)
-      (a === 192 && b === 168) ||          // 192.168.0.0/16 (private)
-      (a === 169 && b === 254)             // 169.254.0.0/16 (link-local)
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 // Intentional outbound requests: this function fetches remote images
 // referenced in HTML source files and embeds them as base64 data URIs to
-// produce self-contained HTML snapshots. URLs are validated by isSafeUrl()
-// to block SSRF against private/internal networks.  [CodeQL js/file-access-to-http]
+// produce self-contained HTML snapshots. Each host is resolved and checked by
+// resolvePublicAddress() (net_guard.ts) and the request is pinned to the
+// checked address, to block SSRF against private/internal networks.  [CodeQL js/file-access-to-http]
 function fetchAndEncode(url: string, timeout: number, redirectCount = 0): Promise<string> {
   if (imgCache.has(url)) return Promise.resolve(imgCache.get(url)!);
   if (!isImageUrl(url)) {
@@ -320,22 +284,28 @@ function fetchAndEncode(url: string, timeout: number, redirectCount = 0): Promis
       return;
     }
 
-    // SSRF protection: block requests to private/internal networks
-    if (!isSafeUrl(parsedUrl)) {
-      const fallback =
-        'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-      console.warn(`  WARN: Blocked request to non-public URL: ${url.slice(0, 70).replace(/\n|\r/g, '')}...`);
-      imgCache.set(url, fallback);
-      resolve(fallback);
-      return;
-    }
+    // SSRF protection: resolve the host, require every address to be public,
+    // and pin the connection to the address that was checked. Redirects come
+    // back through this function, so each hop is checked the same way.
+    resolvePublicAddress(parsedUrl).then(
+      (pinned) => startRequest(pinned),
+      (e: Error) => {
+        const fallback =
+          'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        console.warn(`  WARN: Blocked request (${e.message.replace(/\n|\r/g, '')}): ${url.slice(0, 70).replace(/\n|\r/g, '')}...`);
+        imgCache.set(url, fallback);
+        resolve(fallback);
+      },
+    );
 
+    function startRequest(pinned: { address: string; family: number }): void {
     const client = parsedUrl.protocol === 'https:' ? https : http;
     const req = client.get(
       url,
       {
         headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SnapshotBot/2.0)' },
         timeout,
+        lookup: pinnedLookup(pinned),
       },
       (resp) => {
         if (
@@ -372,7 +342,7 @@ function fetchAndEncode(url: string, timeout: number, redirectCount = 0): Promis
         resp.on('data', (d: Buffer) => chunks.push(d));
         resp.on('end', () => {
           const buf = Buffer.concat(chunks);
-          const ct = resp.headers['content-type'] || 'image/jpeg';
+          const ct = safeImageMime(resp.headers['content-type']);
           const result = `data:${ct};base64,${buf.toString('base64')}`;
           imgCache.set(url, result);
           console.log(
@@ -406,6 +376,7 @@ function fetchAndEncode(url: string, timeout: number, redirectCount = 0): Promis
       imgCache.set(url, fallback);
       resolve(fallback);
     });
+    }
   });
 }
 
@@ -550,7 +521,7 @@ async function embedImages(html: string, concurrency: number, timeout: number): 
     if (replacements.length > 0) {
       const inlined = replaceCssUrlsInText(css, replacements);
       html = html.substring(0, segment.start) +
-        (segment.attribute ? escapeHtmlAttribute(inlined) : inlined) +
+        (segment.attribute ? escapeHtmlAttribute(inlined) : escapeRawText('style', inlined)) +
         html.substring(segment.start + segment.text.length);
     }
   }

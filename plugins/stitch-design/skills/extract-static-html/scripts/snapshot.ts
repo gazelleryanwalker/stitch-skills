@@ -30,6 +30,7 @@ import puppeteer, { type Browser, type Frame } from 'puppeteer';
 import path from 'node:path';
 import fs from 'node:fs';
 import { shouldInlineFrame } from './frame_policy.ts';
+import { launchBrowser } from './browser_launch.ts';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -299,15 +300,11 @@ async function snapshot(opts: Opts): Promise<void> {
 
     // ----- Launch browser -----
     console.log('🚀 Launching browser...');
-    browser = await puppeteer.launch({
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        `--window-size=${width},${height}`,
-      ],
-    });
+    // Sandbox stays on; it is dropped only if the launch fails for a sandbox reason.
+    browser = await launchBrowser(
+      (args) => puppeteer.launch({ headless: true, args }),
+      [`--window-size=${width},${height}`],
+    );
 
     const page = await browser.newPage();
     await page.setViewport({ width, height });
