@@ -12,7 +12,8 @@
  *   npx tsx post_process.ts .stitch/*.html --base-dir . --json
  *
  * Flags:
- *   --base-dir   Base directory for resolving relative paths
+ *   --base-dir   Directory local assets are read from (default: the working
+ *                directory). Paths outside it, and non-image files, are never inlined.
  *   --json       Output machine-readable JSON stats
  *   --dry-run    Report what would be inlined without modifying files
  *   --max-size   Max file size to inline in bytes (default: 5242880 / 5MB)
@@ -20,6 +21,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveLocalFile } from './local_files.ts';
 
 // ---------------------------------------------------------------------------
 // MIME type mapping
@@ -118,7 +120,8 @@ function parseArgs(): Opts {
 Usage: npx tsx post_process.ts <html_file> [...] [options]
 
 Options:
-  --base-dir   Base directory for resolving relative paths
+  --base-dir   Directory local assets are read from (default: the working
+               directory). Paths outside it, and non-image files, are never inlined.
   --json       Output machine-readable JSON stats
   --dry-run    Report what would be inlined without modifying files
   --max-size   Max file size to inline in bytes (default: 5242880 / 5MB)
@@ -221,23 +224,8 @@ function extractCssUrls(text: string): CssUrlRef[] {
 // ---------------------------------------------------------------------------
 // Local path resolution
 // ---------------------------------------------------------------------------
-function resolveLocalFile(localPath: string, baseDir: string): string | null {
-  const candidates = [localPath];
-  if (baseDir) {
-    candidates.push(path.join(baseDir, localPath.replace(/^\//, '')));
-  }
-
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // Permission errors, etc. — skip
-    }
-  }
-  return null;
-}
+// resolveLocalFile lives in local_files.ts: it confines every read to one
+// root directory and to image files, because the HTML may be untrusted.
 
 /**
  * Atomically open, stat, and read a file using a file descriptor.
@@ -287,7 +275,7 @@ function isLocalPath(url: string): boolean {
 // ---------------------------------------------------------------------------
 function inlineImages(
   html: string,
-  baseDir: string,
+  rootDir: string,
   maxSize: number,
   dryRun: boolean,
 ): { html: string; stats: InlineStats } {
@@ -302,9 +290,10 @@ function inlineImages(
   // Handle src, poster, data attributes
   const srcAttrs = ['src', 'poster', 'data'];
   for (const attr of srcAttrs) {
-    const regex = new RegExp(`${attr}="((?!https?:\\/\\/|data:|\\/\\/)[^"]+)"`, 'g');
+    // (?<=\s) keeps this to the real attribute: it must not match data-src, xsrc, etc.
+    const regex = new RegExp(`(?<=\\s)${attr}="((?!https?:\\/\\/|data:|\\/\\/)[^"]+)"`, 'g');
     html = html.replace(regex, (match: string, localPath: string) => {
-      const resolved = resolveLocalFile(localPath, baseDir);
+      const resolved = resolveLocalFile(localPath, rootDir);
       if (!resolved) {
         if (!localPath.endsWith('.js') && !localPath.endsWith('.css')) {
           stats.skippedNotFound.push(localPath);
@@ -339,7 +328,7 @@ function inlineImages(
   // Process from end to preserve indices
   const sorted = [...localUrlRefs].sort((a, b) => b.start - a.start);
   for (const ref of sorted) {
-    const resolved = resolveLocalFile(ref.url, baseDir);
+    const resolved = resolveLocalFile(ref.url, rootDir);
     if (!resolved) {
       stats.skippedNotFound.push(ref.url);
       continue;
@@ -368,14 +357,14 @@ function inlineImages(
   }
 
   // --- Inline SVG <image href="..."> and xlink:href ---
-  const svgHrefRegex = /(href|xlink:href)="((?!https?:\/\/|data:|\/\/)[^"]+)"/g;
+  const svgHrefRegex = /(?<=\s)(href|xlink:href)="((?!https?:\/\/|data:|\/\/)[^"]+)"/g;
   html = html.replace(svgHrefRegex, (match: string, attrName: string, localPath: string) => {
     // Skip non-image hrefs (like <a href>)
     if (!localPath.match(/\.(svg|png|jpg|jpeg|gif|webp|avif|bmp|ico)$/i)) {
       return match;
     }
 
-    const resolved = resolveLocalFile(localPath, baseDir);
+    const resolved = resolveLocalFile(localPath, rootDir);
     if (!resolved) {
       stats.skippedNotFound.push(localPath);
       return match;
@@ -439,7 +428,9 @@ function main(): void {
     try {
       const html = fs.readFileSync(fd, 'utf-8');
 
-      const result = inlineImages(html, opts.baseDir, opts.maxSize, opts.dryRun);
+      const result = // Without --base-dir, assets resolve from the working directory. Either
+      // way nothing outside that directory is ever read.
+      inlineImages(html, opts.baseDir || process.cwd(), opts.maxSize, opts.dryRun);
       processed = result.html;
       stats = result.stats;
 
